@@ -2,15 +2,30 @@ import React, { useState, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAppDispatch, useAppSelector } from '../store/hooks';
 import { logout } from '../store/slices/authSlice';
-import { addMessage, setTyping } from '../store/slices/chatSlice';
+import {
+  addMessage,
+  setTyping,
+  setThreadId,
+  setNeedsClarification,
+  setError,
+  clearMessages,
+} from '../store/slices/chatSlice';
 import ThemeToggle from '../components/ThemeToggle';
+import { chatApiService, StreamMessage } from '../services/chatApi';
 
 const ChatPage: React.FC = () => {
   const [input, setInput] = useState('');
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const dispatch = useAppDispatch();
   const navigate = useNavigate();
-  const { messages, isTyping } = useAppSelector((state) => state.chat);
+  const {
+    messages,
+    isTyping,
+    threadId,
+    nextNode,
+    needsClarification,
+    clarificationAction,
+  } = useAppSelector((state) => state.chat);
   const { user } = useAppSelector((state) => state.auth);
 
   const scrollToBottom = () => {
@@ -21,32 +36,108 @@ const ChatPage: React.FC = () => {
     scrollToBottom();
   }, [messages, isTyping]);
 
-  const handleSend = (e: React.FormEvent) => {
+  const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!input.trim()) return;
 
+    const userQuery = input.trim();
+
     const userMessage = {
       id: Date.now().toString(),
-      text: input,
+      text: userQuery,
       sender: 'user' as const,
       timestamp: new Date(),
     };
 
     dispatch(addMessage(userMessage));
     setInput('');
-
     dispatch(setTyping(true));
+    dispatch(setError(null));
 
-    setTimeout(() => {
-      const botMessage = {
-        id: (Date.now() + 1).toString(),
-        text: `I received your message: "${input}". This is a demo response.`,
-        sender: 'bot' as const,
+    // If not continuing a clarification, reset nextNode
+    const currentNextNode = needsClarification ? nextNode : null;
+    if (!needsClarification) {
+      dispatch(setNeedsClarification({ needs: false, action: null, nextNode: null }));
+    }
+
+    try {
+      await chatApiService.streamChat(userQuery, threadId, currentNextNode, {
+        onMessage: (message: StreamMessage) => {
+          if (message.content && message.message_type !== 'HumanMessage') {
+            const botMessage = {
+              id: `${Date.now()}-${Math.random()}`,
+              text: message.content,
+              sender: 'bot' as const,
+              timestamp: new Date(),
+              messageType: message.message_type,
+            };
+            dispatch(addMessage(botMessage));
+          }
+        },
+        onComplete: (data: StreamMessage) => {
+          dispatch(setTyping(false));
+          if (data.thread_id && !threadId) {
+            dispatch(setThreadId(data.thread_id));
+          }
+          // Reset clarification state on successful completion
+          dispatch(setNeedsClarification({ needs: false, action: null, nextNode: null }));
+        },
+        onHumanRequired: (data: StreamMessage) => {
+          dispatch(setTyping(false));
+          if (data.thread_id && !threadId) {
+            dispatch(setThreadId(data.thread_id));
+          }
+
+          if (data.action === 'user_freetext_input') {
+            dispatch(
+              setNeedsClarification({
+                needs: true,
+                action: data.action,
+                nextNode: data.next_node || null,
+              })
+            );
+
+            const clarificationMessage = {
+              id: `${Date.now()}-system`,
+              text: 'I need more information to help you. Could you please provide more details or clarify your request?',
+              sender: 'system' as const,
+              timestamp: new Date(),
+            };
+            dispatch(addMessage(clarificationMessage));
+          }
+        },
+        onError: (errorMsg: string) => {
+          dispatch(setTyping(false));
+          dispatch(setError(errorMsg));
+
+          const errorMessage = {
+            id: `${Date.now()}-error`,
+            text: `Error: ${errorMsg}`,
+            sender: 'system' as const,
+            timestamp: new Date(),
+          };
+          dispatch(addMessage(errorMessage));
+        },
+      });
+    } catch (err) {
+      dispatch(setTyping(false));
+      const errorMsg = err instanceof Error ? err.message : 'An error occurred';
+      dispatch(setError(errorMsg));
+
+      const errorMessage = {
+        id: `${Date.now()}-error`,
+        text: `Error: ${errorMsg}`,
+        sender: 'system' as const,
         timestamp: new Date(),
       };
-      dispatch(addMessage(botMessage));
-      dispatch(setTyping(false));
-    }, 1000 + Math.random() * 1000);
+      dispatch(addMessage(errorMessage));
+    }
+  };
+
+  const handleClearChat = () => {
+    if (window.confirm('Are you sure you want to clear the chat history?')) {
+      dispatch(clearMessages());
+    }
   };
 
   const handleLogout = () => {
@@ -65,13 +156,23 @@ const ChatPage: React.FC = () => {
               </svg>
             </div>
             <div>
-              <h1 className="text-xl font-bold text-gray-900 dark:text-white">AI Assistant</h1>
-              <p className="text-sm text-gray-500 dark:text-gray-400">Always here to help</p>
+              <h1 className="text-xl font-bold text-gray-900 dark:text-white">Staple AI - Data Agent</h1>
+              <p className="text-sm text-gray-500 dark:text-gray-400">Your intelligent data assistant</p>
             </div>
           </div>
           <div className="flex items-center space-x-4">
             <span className="text-sm text-gray-600 dark:text-gray-400">{user?.email}</span>
             <ThemeToggle />
+            <button
+              onClick={handleClearChat}
+              className="px-3 py-2 text-sm font-medium text-gray-700 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white transition duration-200 flex items-center space-x-1"
+              title="Clear chat history"
+            >
+              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+              </svg>
+              <span>Clear</span>
+            </button>
             <button
               onClick={handleLogout}
               className="px-4 py-2 text-sm font-medium text-gray-700 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white transition duration-200"
@@ -82,6 +183,29 @@ const ChatPage: React.FC = () => {
         </div>
       </header>
 
+      {needsClarification && clarificationAction === 'user_freetext_input' && (
+        <div className="bg-yellow-50 dark:bg-yellow-900/20 border-b border-yellow-200 dark:border-yellow-800 px-6 py-3">
+          <div className="flex items-center space-x-2">
+            <svg
+              className="w-5 h-5 text-yellow-600 dark:text-yellow-400"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth={2}
+                d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
+              />
+            </svg>
+            <p className="text-sm text-yellow-800 dark:text-yellow-200 font-medium">
+              Please provide more details to help me understand your request better.
+            </p>
+          </div>
+        </div>
+      )}
+
       <div className="flex-1 overflow-y-auto px-4 py-6 space-y-4 scrollbar-hide">
         {messages.length === 0 && (
           <div className="flex flex-col items-center justify-center h-full text-center">
@@ -91,10 +215,10 @@ const ChatPage: React.FC = () => {
               </svg>
             </div>
             <h3 className="text-2xl font-bold text-gray-900 dark:text-white mb-2">
-              Start a conversation
+              Welcome to Staple AI
             </h3>
             <p className="text-gray-500 dark:text-gray-400 max-w-md">
-              Ask me anything! I'm here to help you with your questions and tasks.
+              Your intelligent data assistant. Ask me to search, analyze, or explore your documents and data.
             </p>
           </div>
         )}
@@ -102,12 +226,22 @@ const ChatPage: React.FC = () => {
         {messages.map((message) => (
           <div
             key={message.id}
-            className={`flex ${message.sender === 'user' ? 'justify-end' : 'justify-start'}`}
+            className={`flex ${
+              message.sender === 'user'
+                ? 'justify-end'
+                : message.sender === 'system'
+                ? 'justify-center'
+                : 'justify-start'
+            }`}
           >
             <div
-              className={`max-w-[70%] rounded-2xl px-4 py-3 ${
+              className={`${
+                message.sender === 'system' ? 'max-w-[85%]' : 'max-w-[70%]'
+              } rounded-2xl px-4 py-3 ${
                 message.sender === 'user'
                   ? 'bg-primary-600 text-white'
+                  : message.sender === 'system'
+                  ? 'bg-yellow-50 dark:bg-yellow-900/20 text-yellow-800 dark:text-yellow-200 border border-yellow-200 dark:border-yellow-800'
                   : 'bg-white dark:bg-gray-800 text-gray-900 dark:text-white border border-gray-200 dark:border-gray-700'
               }`}
             >
@@ -116,6 +250,8 @@ const ChatPage: React.FC = () => {
                 className={`text-xs mt-1 ${
                   message.sender === 'user'
                     ? 'text-primary-100'
+                    : message.sender === 'system'
+                    ? 'text-yellow-600 dark:text-yellow-400'
                     : 'text-gray-500 dark:text-gray-400'
                 }`}
               >
@@ -156,7 +292,11 @@ const ChatPage: React.FC = () => {
                     handleSend(e);
                   }
                 }}
-                placeholder="Type your message..."
+                placeholder={
+                  needsClarification
+                    ? 'Please provide more details...'
+                    : 'Type your message...'
+                }
                 rows={1}
                 className="w-full px-4 py-3 pr-12 rounded-xl border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-primary-500 focus:border-transparent transition duration-200 outline-none resize-none"
                 style={{ minHeight: '48px', maxHeight: '120px' }}
